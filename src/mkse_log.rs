@@ -1657,6 +1657,11 @@ impl MkseLog {
     pub fn virgin_rows(&self) -> usize {
         self.virgin.len()
     }
+    /// DocMap rows (rows layout) that hold a chunk of a document's current
+    /// version: the live rows; freed rows are reused only after a repack.
+    pub fn doc_rows_in_use(&self) -> Vec<u32> {
+        self.doc_rows.iter().enumerate().filter(|(_, x)| x.is_some()).map(|(r, _)| r as u32).collect()
+    }
     pub fn pending_keywords(&self) -> usize {
         self.pending_kws.len()
     }

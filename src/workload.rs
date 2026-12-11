@@ -175,6 +175,9 @@ pub struct Trace {
     pub setup_kws: HashMap<u32, Vec<u32>>,
     /// document chunks written by the replayed events (new documents and new versions)
     pub replay_doc_bytes: Vec<usize>,
+    /// every document the trace creates, at its largest length (sizes the
+    /// version records of a log snapshot)
+    pub max_len: HashMap<u32, usize>,
 }
 
 /// Read a trace: tab-separated lines `t op doc owner len added removed`, with
@@ -244,7 +247,12 @@ pub fn load_trace(path: &str, build_frac: f64, build_until: Option<i64>, max_eve
     let mut setup_kws = HashMap::new();
     let mut setup_lens = HashMap::new();
     let mut replay_doc_bytes = Vec::new();
+    let mut max_len: HashMap<u32, usize> = HashMap::new();
     for (i, e) in events.iter().enumerate() {
+        if e.op != TraceOp::Del {
+            let l = max_len.entry(e.doc).or_insert(0);
+            *l = (*l).max(e.len);
+        }
         if i == setup_events {
             for (&d, (l, ws)) in &cur {
                 setup_kws.insert(d, ws.clone());
@@ -330,7 +338,7 @@ pub fn load_trace(path: &str, build_frac: f64, build_until: Option<i64>, max_eve
         doc_kw,
         nb,
         default_len,
-        trace: Some(Trace { names, events, setup_events, setup_mm, setup_kws, replay_doc_bytes }),
+        trace: Some(Trace { names, events, setup_events, setup_mm, setup_kws, replay_doc_bytes, max_len }),
     }
 }
 
@@ -555,6 +563,13 @@ pub fn log_cfg(a: &Args, wl: &Workload) -> LogCfg {
     let ver_cap = match a.s("ver-cap", "auto").as_str() {
         "auto" => {
             let recs: usize = match doc_layout {
+                // a trace: every document it ever creates, at its largest length
+                DocLayout::Rows if wl.trace.is_some() => wl.trace.as_ref().unwrap().max_len.values()
+                    .map(|&l| {
+                        let n = ((l + doc_row - 1) / doc_row).max(1);
+                        (n + rpr - 1) / rpr
+                    })
+                    .sum(),
                 DocLayout::Rows => wl
                     .docs
                     .iter()
@@ -563,6 +578,7 @@ pub fn log_cfg(a: &Args, wl: &Workload) -> LogCfg {
                         (n + rpr - 1) / rpr
                     })
                     .sum(),
+                DocLayout::Cuckoo if wl.trace.is_some() => wl.trace.as_ref().unwrap().max_len.len(),
                 DocLayout::Cuckoo => wl.docs.len(),
                 DocLayout::Fixed => 0,
             };
