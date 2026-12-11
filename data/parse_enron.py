@@ -13,11 +13,19 @@ from nltk.tokenize import word_tokenize
 from nltk.corpus import stopwords, words
 
 
-nltk.download("punkt", quiet=True)
+def _ensure(resource, path):
+    """Download an NLTK resource only if it is not installed already."""
+    try:
+        nltk.data.find(path)
+    except LookupError:
+        nltk.download(resource, quiet=True)
+
+
+_ensure("punkt", "tokenizers/punkt")
 # NLTK 3.8.2 and later tokenize with punkt_tab
-nltk.download("punkt_tab", quiet=True)
-nltk.download("stopwords", quiet=True)
-nltk.download("words", quiet=True)
+_ensure("punkt_tab", "tokenizers/punkt_tab")
+_ensure("stopwords", "corpora/stopwords")
+_ensure("words", "corpora/words")
 
 ENGLISH_WORDS = set(words.words())
 STOP_WORDS = set(stopwords.words("english"))

@@ -190,6 +190,12 @@ def main():
         print(f"{a.dumps[0]}: {n} pages, {c['ins']} inserts, {c['edit']} edits, {c['del']} deletes", file=sys.stderr)
         return
 
+    # the output comes first (OUT.tsv DUMP ...): refuse what looks like a swap
+    if a.out.endswith((".xml", ".bz2", ".gz")):
+        sys.exit(f"the first argument is the output trace, got a dump name: {a.out} (usage: wiki_trace.py OUT.tsv DUMP [DUMP ...])")
+    missing = [d for d in a.dumps if not os.path.isfile(d)]
+    if missing:
+        sys.exit(f"dump files not found: {missing} (usage: wiki_trace.py OUT.tsv DUMP [DUMP ...])")
     outdir = os.path.dirname(os.path.abspath(a.out))
     os.makedirs(outdir, exist_ok=True)
     raws = []
@@ -205,9 +211,28 @@ def main():
         if a.changes_only:
             cmd.append("--changes-only")
         procs.append(subprocess.Popen(cmd))
-    failed = [d for d, p in zip(a.dumps, procs) if p.wait() != 0]
-    if failed:
-        sys.exit(f"parsing failed for {failed}")
+    # wait for all parts; if one fails, stop the others
+    failed = []
+    pending = list(zip(a.dumps, procs))
+    while pending:
+        for d, p in list(pending):
+            rc = p.poll()
+            if rc is not None:
+                pending.remove((d, p))
+                if rc != 0:
+                    failed.append(d)
+        if failed:
+            for _, p in pending:
+                p.terminate()
+            for _, p in pending:
+                p.wait()
+            for r in raws:
+                if os.path.exists(r):
+                    os.unlink(r)
+            sys.exit(f"parsing failed for {failed}; stopped the other parts")
+        if pending:
+            import time
+            time.sleep(1)
     # sort by time, then page, then revision order (GNU sort spills to disk)
     sorted_path = os.path.join(outdir, f".{os.path.basename(a.out)}.sorted")
     env = dict(os.environ, LC_ALL="C")
