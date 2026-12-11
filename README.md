@@ -1,6 +1,12 @@
-# UOKVS - Updatable Oblivious Key-Value Stores
+# DU-OKVS - Delegated Updatable Oblivious Key-Value Stores
 
-UOKVS is an Updatable Oblivious Key-Value Store for building secure multi-key searchable encryption. It allows data owners to share encrypted multimaps with multiple clients while supporting dynamic insertions and strong privacy guarantees without the need for data replication.
+Code for the paper *Delegated Updatable Oblivious Key-Value Stores and Application to Multi-Key Searchable Encryption*.
+
+A delegated updatable oblivious key-value store (DU-OKVS) turns a PIR-served map into a private, shared, and updatable one with per-label access control: a single owner inserts and updates entries, and clients read the entries of the labels they were granted. This repository implements DU-OKVS (Cuckoo hashing with invalidation), the dynamic multi-key searchable encryption (MKSE) scheme built from it, and updatable, batched servers for FrodoPIR, Spiral, and YPIR+SP. One encrypted copy of the data serves all clients, without per-client replication.
+
+## Reproducing the paper
+
+The evaluation in the paper is produced by `scripts/eval_all.sh`; [EXPERIMENTS.md](EXPERIMENTS.md) describes each stage, the files it writes, and the configuration knobs. The DU-OKVS core is in `src/uokvs.rs`, the dynamic MKSE in `src/mkse_log.rs`, and the benchmark driver in `src/bin/uokvs_bench.rs`.
 
 ## Warning
 
@@ -10,7 +16,7 @@ This implementation was built specifically to produce data for our research pape
 
 If you plan to do searchable encryption in a production environment, you should seek or create a properly audited implementation. If you create a production-ready version of this code and can verify its security, please let me know and I'll be happy to link to your repository.
 
-## Features
+## Features of the original static benchmark (`mkse` binary)
 
 - Unkeyed PIR with flexible-sharing mechanisms.
 - Oblivious Cuckoo hashing with random walk and BFS for secure, updatable storage.

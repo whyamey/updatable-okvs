@@ -10,9 +10,12 @@
 //! Run `uokvs_bench <cmd> --help` for options. Outputs are CSV files.
 
 use mkse::mkse_dyn::{Mkse, MkseCfg, MkseOp, OpKind};
-use mkse::mkse_log::{median, pir_name, Action, DocLayout, LogCfg, MkseLog, Policy, Profile, PIR_COMBOS};
+use mkse::mkse_log::{median, pir_name, Action, DocLayout, MkseLog, Policy, Profile, PIR_COMBOS};
 use mkse::pir_backend::{random_rows, FrodoPir, Pir, SpiralPir};
 use mkse::uokvs::{derive, Discipline, Evict, Key, OwnerKeys, Params, Table, UpdateMode};
+use mkse::workload::{
+    disc_of, evict_of, load_data, log_cfg, mode_of, parse_num, replay, setup_multimap, synthetic, workload, Args, Event, ReplayOpts, ReplayState,
+};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -26,70 +29,6 @@ use std::time::Instant;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // ------------------------------------------------------------------ args
-
-struct Args(HashMap<String, String>);
-impl Args {
-    fn parse(v: &[String]) -> Self {
-        let mut m = HashMap::new();
-        let mut i = 0;
-        while i < v.len() {
-            if let Some(k) = v[i].strip_prefix("--") {
-                if i + 1 < v.len() && !v[i + 1].starts_with("--") {
-                    m.insert(k.to_string(), v[i + 1].clone());
-                    i += 2;
-                } else {
-                    m.insert(k.to_string(), "true".into());
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-        Args(m)
-    }
-    fn s(&self, k: &str, d: &str) -> String {
-        self.0.get(k).cloned().unwrap_or_else(|| d.to_string())
-    }
-    fn u(&self, k: &str, d: usize) -> usize {
-        self.0.get(k).map(|x| parse_num(x) as usize).unwrap_or(d)
-    }
-    fn f(&self, k: &str, d: f64) -> f64 {
-        self.0.get(k).map(|x| x.parse().unwrap()).unwrap_or(d)
-    }
-    fn b(&self, k: &str) -> bool {
-        self.0.contains_key(k)
-    }
-    fn list(&self, k: &str, d: &str) -> Vec<usize> {
-        self.s(k, d).split(',').filter(|x| !x.is_empty()).map(|x| parse_num(x) as usize).collect()
-    }
-}
-
-fn parse_num(x: &str) -> f64 {
-    x.replace('_', "").parse::<f64>().unwrap_or_else(|_| panic!("bad number {x}"))
-}
-
-fn evict_of(s: &str) -> Evict {
-    match s {
-        "rw" => Evict::Rw,
-        "bfs" => Evict::Bfs,
-        _ => panic!("--evict rw|bfs"),
-    }
-}
-fn disc_of(s: &str) -> Discipline {
-    match s {
-        "paper" => Discipline::Paper,
-        "legacy" => Discipline::Legacy,
-        "noinv" => Discipline::NoInvalidation,
-        _ => panic!("--disc paper|legacy|noinv"),
-    }
-}
-fn mode_of(s: &str) -> UpdateMode {
-    match s {
-        "inval" => UpdateMode::Invalidation,
-        "inplace" => UpdateMode::InPlace,
-        _ => panic!("--update-mode inval|inplace"),
-    }
-}
 
 fn csv(path: &str, header: &str) -> BufWriter<File> {
     if let Some(dir) = Path::new(path).parent() {
@@ -592,57 +531,6 @@ fn churn(a: &Args) {
 
 // ------------------------------------------------------------------ data
 
-/// keyword -> ids, sorted by id within a keyword; ids are the file names.
-fn load_data(dir: &str) -> (Vec<(String, Vec<u32>)>, HashMap<u32, usize>) {
-    let buf = std::fs::read_to_string(Path::new(dir).join("keyword_file_map.json")).expect("keyword_file_map.json");
-    let v: sonic_rs::Value = sonic_rs::from_str(&buf).expect("json");
-    use sonic_rs::{JsonContainerTrait, JsonValueTrait};
-    let mut mm = Vec::new();
-    let mut ids_seen = HashSet::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj.iter() {
-            let mut ids: Vec<u32> = val
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect())
-                .unwrap_or_default();
-            ids.sort_unstable();
-            ids.dedup();
-            ids_seen.extend(ids.iter().copied());
-            mm.push((k.to_string(), ids));
-        }
-    }
-    mm.sort_by(|a, b| a.0.cmp(&b.0));
-    // document lengths from the files themselves, if present
-    let mut lens = HashMap::new();
-    for id in ids_seen {
-        if let Ok(md) = std::fs::metadata(Path::new(dir).join(id.to_string())) {
-            lens.insert(id, md.len() as usize);
-        }
-    }
-    (mm, lens)
-}
-
-/// Zipf-like synthetic multimap: `kw` keywords over `docs` documents with
-/// `per_doc` keywords per document on average.
-fn synthetic(kw: usize, docs: usize, per_doc: usize, rng: &mut StdRng) -> (Vec<(String, Vec<u32>)>, usize) {
-    let weights: Vec<f64> = (1..=kw).map(|r| 1.0 / r as f64).collect();
-    let total: f64 = weights.iter().sum();
-    let cdf: Vec<f64> = weights.iter().scan(0.0, |acc, w| { *acc += w / total; Some(*acc) }).collect();
-    let mut mm: Vec<Vec<u32>> = vec![vec![]; kw];
-    for d in 1..=docs as u32 {
-        let k = rng.gen_range(1..=2 * per_doc);
-        let mut chosen = HashSet::new();
-        for _ in 0..k {
-            let u: f64 = rng.gen();
-            let i = cdf.partition_point(|&c| c < u).min(kw - 1);
-            if chosen.insert(i) {
-                mm[i].push(d);
-            }
-        }
-    }
-    (mm.into_iter().enumerate().filter(|(_, v)| !v.is_empty()).map(|(i, v)| (format!("w{i}"), v)).collect(), docs)
-}
-
 fn mk_cfg(a: &Args, evict: Evict, postings: usize, doc_chunks: usize, keywords: usize) -> MkseCfg {
     let bucket = a.u("bucket-bytes", 8192);
     let pb = a.u("posting-bytes", 40);
@@ -1013,319 +901,6 @@ fn pir(a: &Args) {
 
 // ------------------------------------------------------------------ design
 
-struct Workload {
-    mm_full: Vec<(String, Vec<u32>)>,
-    lens: HashMap<u32, usize>,
-    docs: Vec<u32>,
-    doc_kw: HashMap<u32, Vec<String>>,
-    nb: usize,
-    default_len: usize,
-}
-
-fn workload(a: &Args, rng: &mut StdRng) -> Workload {
-    let (mm_full, lens) = if a.b("data") {
-        load_data(&a.s("data", ""))
-    } else {
-        let sp = a.list("synthetic", "20000,100000,40");
-        let (mm, _) = synthetic(sp[0], sp[1], sp[2], rng);
-        (mm, HashMap::new())
-    };
-    let mut doc_kw: HashMap<u32, Vec<String>> = HashMap::new();
-    for (w, ids) in &mm_full {
-        for &id in ids {
-            doc_kw.entry(id).or_default().push(w.clone());
-        }
-    }
-    let mut docs: Vec<u32> = doc_kw.keys().copied().collect();
-    docs.sort_unstable();
-    if a.s("order", "fileid") == "random" {
-        docs.shuffle(rng);
-    }
-    let maxd = a.u("max-docs", 0);
-    if maxd > 0 && docs.len() > maxd {
-        docs.truncate(maxd);
-    }
-    let keep: HashSet<u32> = docs.iter().copied().collect();
-    let mm_full: Vec<(String, Vec<u32>)> = mm_full
-        .into_iter()
-        .map(|(w, ids)| (w, ids.into_iter().filter(|i| keep.contains(i)).collect::<Vec<_>>()))
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
-    doc_kw.retain(|d, _| keep.contains(d));
-    let nb = (a.f("build-frac", 0.8) * docs.len() as f64) as usize;
-    let wl = Workload { mm_full, lens, docs, doc_kw, nb, default_len: a.u("default-doc-len", 4096) };
-    let shared = match a.s("scale-mode", "disjoint").as_str() {
-        "disjoint" => false,
-        "shared" => true,
-        x => panic!("--scale-mode shared|disjoint, got {x}"),
-    };
-    scale_workload(wl, a.u("scale", 1).max(1), shared)
-}
-
-/// `--scale k`: k copies of the corpus. Copy c renames document id to
-/// `id + c * (max id + 1)`. `--scale-mode disjoint` (default) also renames
-/// keyword w to `w~c` (copy 0 keeps the original names), so keywords,
-/// postings, documents and DocMap chunks grow k-fold with the same
-/// per-keyword statistics (vocabulary linear in the corpus: the worst case).
-/// `--scale-mode shared` keeps the keywords: kappa stays fixed and every
-/// keyword's volume (and so its chunks, and mu) grows k-fold. The document order
-/// interleaves the copies round-robin (d1 of every copy, then d2, ...), so
-/// the setup holds all copies of the first `nb` documents and the replay
-/// interleaves the k operation streams: each keyword sees appends at the same
-/// rate per original document, and appends per original document scale by k.
-fn scale_workload(wl: Workload, k: usize, shared: bool) -> Workload {
-    if k == 1 {
-        return wl;
-    }
-    let off = wl.docs.iter().copied().max().unwrap_or(0) as u64 + 1;
-    assert!(off * k as u64 <= u32::MAX as u64, "--scale {k}: document ids do not fit in u32");
-    let cid = |id: u32, c: usize| (id as u64 + c as u64 * off) as u32;
-    let cname = |w: &str, c: usize| if c == 0 || shared { w.to_string() } else { format!("{w}~{c}") };
-    let mut mm_full = Vec::with_capacity(if shared { wl.mm_full.len() } else { wl.mm_full.len() * k });
-    if shared {
-        // one list per keyword: every copy's ids, ascending
-        for (w, ids) in &wl.mm_full {
-            mm_full.push((w.clone(), (0..k).flat_map(|c| ids.iter().map(move |&i| cid(i, c))).collect::<Vec<_>>()));
-        }
-    } else {
-        for c in 0..k {
-            for (w, ids) in &wl.mm_full {
-                mm_full.push((cname(w, c), ids.iter().map(|&i| cid(i, c)).collect::<Vec<_>>()));
-            }
-        }
-    }
-    let names: HashSet<&str> = mm_full.iter().map(|(w, _)| w.as_str()).collect();
-    assert_eq!(names.len(), mm_full.len(), "--scale: a renamed keyword collides with an existing one");
-    let mut lens = HashMap::with_capacity(wl.lens.len() * k);
-    for (&id, &l) in &wl.lens {
-        for c in 0..k {
-            lens.insert(cid(id, c), l);
-        }
-    }
-    // setup: all copies of the first nb documents. Replay: round-robin over the
-    // copies; in shared mode copy c replays the original stream rotated by
-    // c R / k, so the k copies of one document are not adjacent and a window of
-    // A appends sees as many distinct documents (and so keywords) as at k = 1,
-    // drawn from k parts of the corpus (with adjacent copies a window would hold
-    // only A / k distinct documents and shrink kappa_A)
-    let (setup, replay) = wl.docs.split_at(wl.nb);
-    let r = replay.len().max(1);
-    let mut docs: Vec<u32> = setup.iter().flat_map(|&d| (0..k).map(move |c| cid(d, c))).collect();
-    for i in 0..replay.len() {
-        for c in 0..k {
-            let j = if shared { (i + c * r / k) % r } else { i };
-            docs.push(cid(replay[j], c));
-        }
-    }
-    let mut doc_kw = HashMap::with_capacity(wl.doc_kw.len() * k);
-    for (&d, ws) in &wl.doc_kw {
-        for c in 0..k {
-            doc_kw.insert(cid(d, c), ws.iter().map(|w| cname(w, c)).collect::<Vec<_>>());
-        }
-    }
-    Workload { mm_full, lens, docs, doc_kw, nb: wl.nb * k, default_len: wl.default_len }
-}
-
-fn log_cfg(a: &Args, wl: &Workload) -> LogCfg {
-    let bucket = a.u("bucket-bytes", 8192);
-    let pb = a.u("posting-bytes", 40);
-    let slot_over = mkse::uokvs::NONCE + mkse::uokvs::META + mkse::uokvs::CHECK;
-    let val_len = bucket - slot_over;
-    let c = val_len / pb;
-    let evict = evict_of(&a.s("evict", "bfs"));
-    // design default: BFS with alpha = 20 (with sigma = 16; Theorem intro-bfs)
-    let alpha = a.u("alpha", 20);
-    // ValMap: canonical chunks of the full dataset, inflated by --mu-factor
-    let del = a.f("del-frac", 0.02) + a.f("docdel-frac", 0.002) * 40.0;
-    let chunks: usize = wl
-        .mm_full
-        .iter()
-        .map(|(_, ids)| ((ids.len() as f64 * (1.0 + del)).ceil() as usize + c - 1) / c)
-        .sum();
-    let mu_of = |mf: f64| ((mf * chunks as f64).ceil() as usize).max(64);
-    let mu_val = match a.s("val-mu", "auto").as_str() {
-        "auto" => mu_of(a.f("mu-factor", 2.0)),
-        x => parse_num(x) as usize,
-    };
-    // public ValMap rebuild size: ceil(0.46 mu) of the reuse-mode table (keep
-    // mode, --no-reuse, takes mu at --reuse-mu-factor, default 2.0, so its
-    // larger table absorbs the fillers and superseded chunks of an epoch)
-    let val_cap = match a.s("val-cap", "auto").as_str() {
-        "auto" => {
-            let mu_r = if a.b("no-reuse") { mu_of(a.f("reuse-mu-factor", 2.0)) } else { mu_val };
-            (a.f("val-cap-frac", 0.46) * mu_r as f64).ceil() as usize
-        }
-        x => parse_num(x) as usize,
-    };
-    let doc_row = a.u("doc-row", 1024);
-    let doc_chunks: usize = wl
-        .docs
-        .iter()
-        .map(|d| ((wl.lens.get(d).copied().unwrap_or(wl.default_len) + doc_row - 1) / doc_row).max(1))
-        .sum();
-    let edits = a.f("upd-frac", 0.02) * wl.doc_kw.values().map(|v| v.len()).sum::<usize>() as f64 * (1.0 - a.f("build-frac", 0.8));
-    let avg = doc_chunks as f64 / wl.docs.len().max(1) as f64;
-    let doc_rows = ((doc_chunks as f64 + edits * avg) * (1.0 + a.f("doc-spare", 0.2))).ceil() as usize + 64;
-    // public cap on live DocMap chunks at a repack / rebuild: the expected
-    // content (all documents of the data set + edits) without the spare rows,
-    // so a repack leaves doc_rows - doc_live_cap ~ doc-spare * doc_live_cap + 64
-    // never-written rows
-    let doc_live_cap = match a.s("doc-live-cap", "auto").as_str() {
-        "auto" => (doc_chunks as f64 + edits * avg).ceil() as usize,
-        x => parse_num(x) as usize,
-    };
-    let stateless = a.b("stateless");
-    let policy = match a.s("policy", "batched").as_str() {
-        // stateless clients: every batch commits everything pending (theta = 1),
-        // so the pending stash stays below 2B and VolMap is refreshed per batch
-        "batched" if stateless => {
-            let b = a.u("b", 100);
-            let k = match a.s("k", "auto").as_str() {
-                "auto" => b + b / 8,
-                x => parse_num(x) as usize,
-            };
-            Policy::Batched { b, k, theta: a.u("theta", 1).max(1), age: usize::MAX / 4 }
-        }
-        "batched" => {
-            // recommended schedule: large batches, flush a keyword once a full chunk is pending
-            let b = a.u("b", 10_000);
-            let theta = a.u("theta", c).max(1);
-            let k = match a.s("k", "auto").as_str() {
-                "auto" => (3 * b + 2 * theta - 1) / (2 * theta) + 2,
-                // dry run: batches serve all due work (k_measure); K is a placeholder
-                "measure" => 1,
-                x => parse_num(x) as usize,
-            };
-            // log budget: --age in batches, or --age-appends A (= A / B batches;
-            // every posting is then committed within A appends unless K overflows)
-            let age = match (a.s("age-appends", "").as_str(), a.s("age", "inf").as_str()) {
-                ("", "inf") => usize::MAX / 4,
-                ("", x) => parse_num(x) as usize,
-                (x, _) => {
-                    let ap = parse_num(x) as usize;
-                    assert!(ap >= b && ap % b == 0, "--age-appends {ap} must be a positive multiple of --b {b}");
-                    ap / b
-                }
-            };
-            Policy::Batched { b, k, theta, age }
-        }
-        "perop" => Policy::Batched { b: 1, k: 1, theta: a.u("theta", c / 2).max(1), age: usize::MAX / 4 },
-        "rebuild" => Policy::Rebuild { r: a.u("r", 100_000) },
-        x => panic!("--policy batched|perop|rebuild, got {x}"),
-    };
-    let doc_layout = match a.s("doc-layout", if stateless { "fixed" } else { "rows" }).as_str() {
-        "rows" => DocLayout::Rows,
-        "cuckoo" => DocLayout::Cuckoo,
-        "fixed" => DocLayout::Fixed,
-        x => panic!("--doc-layout rows|cuckoo|fixed, got {x}"),
-    };
-    assert!(!stateless || doc_layout == DocLayout::Fixed, "--stateless needs --doc-layout fixed (clients keep no version records)");
-    let pend_pad = match &policy {
-        Policy::Batched { b, .. } => 2 * b,
-        _ => 0,
-    };
-    // public number of version records in a log snapshot: those of every
-    // document of the data set at its original length, plus --ver-spare
-    // (default 10%) headroom for edits, plus 64
-    let record_body = a.u("record-body", pb.max(40));
-    let rpr = ((record_body - 8) / 4).max(1);
-    let ver_cap = match a.s("ver-cap", "auto").as_str() {
-        "auto" => {
-            let recs: usize = match doc_layout {
-                DocLayout::Rows => wl
-                    .docs
-                    .iter()
-                    .map(|d| {
-                        let n = ((wl.lens.get(d).copied().unwrap_or(wl.default_len) + doc_row - 1) / doc_row).max(1);
-                        (n + rpr - 1) / rpr
-                    })
-                    .sum(),
-                DocLayout::Cuckoo => wl.docs.len(),
-                DocLayout::Fixed => 0,
-            };
-            if recs == 0 { 0 } else { (recs as f64 * (1.0 + a.f("ver-spare", 0.1))).ceil() as usize + 64 }
-        }
-        x => parse_num(x) as usize,
-    };
-    // fixed DocMap layout: version-map slots per epoch (one per edit or
-    // removal): 1.2 x the expected edits and removals between scheduled rebuilds
-    // E_V (ValMap rebuild period): --major-every, or its alias --val-every
-    let major_every = a.u("val-every", a.u("major-every", 1_000_000));
-    let val_every = match policy {
-        Policy::Rebuild { r } => r,
-        Policy::Batched { .. } => major_every,
-    };
-    // E_L (log compaction period): default E_V, i.e. every log compaction is a
-    // ValMap rebuild (10^6 by default; 0 = never)
-    let log_every = match a.s("log-every", "auto").as_str() {
-        "auto" => val_every,
-        x => parse_num(x) as usize,
-    };
-    assert!(
-        val_every == 0 || log_every == 0 || val_every % log_every == 0,
-        "--major-every (E_V = {val_every}) must be a multiple of --log-every (E_L = {log_every})"
-    );
-    let coupled = log_every == 0 || log_every == val_every;
-    // P̂, posting records in every log snapshot. auto: 0 when every log
-    // compaction is a ValMap rebuild (nothing is pending then); otherwise
-    // E_V, the safe public bound (pending postings <= appends since the last
-    // ValMap rebuild < E_V), which is large: give --pend-cap N, e.g. from a
-    // dry run with --pend-cap measure (eval_all.sh does that).
-    let (pend_cap, pend_measure) = match a.s("pend-cap", "auto").as_str() {
-        "auto" if coupled => (0, false),
-        "auto" if val_every > 0 => (val_every, false),
-        "auto" => panic!("--log-every {log_every} without ValMap rebuilds (--major-every 0) needs --pend-cap N (or --pend-cap measure for a dry run)"),
-        "measure" => (0, true),
-        x => (parse_num(x) as usize, false),
-    };
-    let vmap_pad = match a.s("vmap-pad", "auto").as_str() {
-        "auto" => {
-            let e = if major_every > 0 { major_every } else { 1_000_000 };
-            (1.2 * (a.f("upd-frac", 0.02) + a.f("docdel-frac", 0.002)) * e as f64).ceil() as usize + 64
-        }
-        x => parse_num(x) as usize,
-    };
-    let k_measure = matches!(policy, Policy::Batched { .. }) && a.s("k", "auto") == "measure";
-    let tparams = |mu: usize, val_len: usize, sigma: usize| Params {
-        mu,
-        p: 1,
-        s: a.u("s", 4),
-        alpha,
-        sigma,
-        evict,
-        disc: disc_of(&a.s("disc", "paper")),
-        bfs_max_branch: a.u("branch", 2),
-        bfs_max_depth: a.u("depth", 64),
-        val_len,
-    };
-    LogCfg {
-        val: tparams(mu_val, val_len, a.u("sigma", 16)),
-        posting_bytes: pb,
-        policy,
-        major_every,
-        log_every,
-        pend_cap,
-        pend_measure,
-        k_measure,
-        // --age-appends: phased deadlines; --age (batches): the unphased rule
-        age_phased: a.b("age-appends"),
-        doc_layout,
-        doc: tparams(((a.f("doc-mu-factor", 2.0) * (doc_chunks as f64 + edits * avg)).ceil() as usize).max(64), doc_row, a.u("doc-sigma", 64)),
-        doc_row_bytes: doc_row,
-        doc_rows,
-        record_body,
-        kw_pad: wl.mm_full.len(),
-        reuse_freed: !a.b("no-reuse"),
-        stateless,
-        pend_pad,
-        val_cap,
-        doc_live_cap,
-        doc_repack_below: a.u("doc-repack-below", 0),
-        ver_cap,
-        vmap_pad,
-    }
-}
-
 fn policy_cols(p: &Policy, k_measure: bool) -> String {
     match p {
         Policy::Batched { b, k, theta, age } => {
@@ -1364,14 +939,7 @@ fn design(a: &Args) {
     let cfg = log_cfg(a, &wl);
     let label = a.s("label", "run");
     let pre = a.s("out-prefix", "results/design/run");
-    let build: HashSet<u32> = wl.docs[..wl.nb].iter().copied().collect();
-    let mm_build: Vec<(String, Vec<u32>)> = wl
-        .mm_full
-        .iter()
-        .map(|(w, ids)| (w.clone(), ids.iter().copied().filter(|i| build.contains(i)).collect::<Vec<_>>()))
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
-    let all_kw: Vec<String> = wl.mm_full.iter().map(|(w, _)| w.clone()).collect();
+    let (mm_build, all_kw) = setup_multimap(&wl);
     let postings_total: usize = wl.mm_full.iter().map(|(_, v)| v.len()).sum();
     println!(
         "[{label}] {} keywords, {} docs ({} at setup), {} postings (scale {} {}); C={} ValMap mu={} DocMap {:?} rows={} policy={:?} ValMap rebuild every {} (E_V), log compaction every {} (E_L), pending records per snapshot {}",
@@ -1451,9 +1019,6 @@ fn design(a: &Args) {
     let search_sample = a.u("search-sample", 10);
     let pir_search = a.u("pir-search", 2);
     let snap_every = a.u("snap-every", 5000);
-    let mut refmm: HashMap<String, Vec<u32>> = mm_build.iter().cloned().collect();
-    let mut live_docs: Vec<u32> = wl.docs[..wl.nb].to_vec();
-    let mut deleted: HashSet<u32> = HashSet::new();
 
     // accounting; owner upload split by what is uploaded
     let mut owner_upload: usize = 0;
@@ -1486,8 +1051,6 @@ fn design(a: &Args) {
     // server also holds the old ValMap / DocMap / log (the log as of the previous action)
     let mut storage_peak_cow = storage_peak;
     let mut last_log = m.log_bytes();
-    let mut last_snap = 0usize;
-    let mut last_search = 0usize;
     let mut owner_ms_total = 0.0;
     let mut pir_hint_ms_total = 0.0;
     let mut stash_peak_seen = 0usize;
@@ -1650,94 +1213,16 @@ fn design(a: &Args) {
         }
     };
 
-    snap(&m, &mut ws);
-    if !m.halted {
-        do_search(&m, &refmm, &mut rng, &mut pv, &mut pd, &mut wq);
-    }
-    let t_replay = Instant::now();
-    // --max-appends N: stop the replay after N log appends (a prefix of the workload)
-    let max_appends = a.u("max-appends", 0);
-    // a structure that halted already at setup (stash overflow of its Encode) replays nothing
-    let replay_docs = if m.halted { &wl.docs[..0] } else { &wl.docs[wl.nb..] };
-    'replay: for &d in replay_docs {
-        let len = wl.lens.get(&d).copied().unwrap_or(wl.default_len);
-        for w in wl.doc_kw[&d].clone() {
-            if max_appends > 0 && m.total_appends >= max_appends {
-                live_docs.push(d);
-                break 'replay;
-            }
-            let t = Instant::now();
-            let act = m.insert(&w, d, len, &mut rng);
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            handle(act, ms, &mut m, &mut rng, &mut pv, &mut pd, &mut wb, &mut we);
-            if m.halted {
-                break 'replay;
-            }
-            refmm.entry(w).or_default().push(d);
-            let r: f64 = rng.gen();
-            if r < del_frac {
-                let w2 = &all_kw[rng.gen_range(0..all_kw.len())];
-                if let Some(list) = refmm.get_mut(w2) {
-                    if !list.is_empty() {
-                        let id = list.remove(rng.gen_range(0..list.len()));
-                        let t = Instant::now();
-                        let act = m.delete_posting(w2, id, &mut rng);
-                        let ms = t.elapsed().as_secs_f64() * 1e3;
-                        handle(act, ms, &mut m, &mut rng, &mut pv, &mut pd, &mut wb, &mut we);
-                        if m.halted {
-                            break 'replay;
-                        }
-                    }
-                }
-            } else if r < del_frac + upd_frac && !live_docs.is_empty() {
-                let id = *live_docs.choose(&mut rng).unwrap();
-                let base = wl.lens.get(&id).copied().unwrap_or(wl.default_len) as f64;
-                let nl = (base * rng.gen_range(0.5..1.5)).max(1.0) as usize;
-                let t = Instant::now();
-                let act = m.update_doc(id, nl, &mut rng);
-                let ms = t.elapsed().as_secs_f64() * 1e3;
-                handle(act, ms, &mut m, &mut rng, &mut pv, &mut pd, &mut wb, &mut we);
-                if m.halted {
-                    break 'replay;
-                }
-            } else if r < del_frac + upd_frac + docdel_frac && !live_docs.is_empty() {
-                let k = rng.gen_range(0..live_docs.len());
-                let id = live_docs.swap_remove(k);
-                let t = Instant::now();
-                let act = m.delete_doc(id, &mut rng);
-                let ms = t.elapsed().as_secs_f64() * 1e3;
-                handle(act, ms, &mut m, &mut rng, &mut pv, &mut pd, &mut wb, &mut we);
-                if m.halted {
-                    break 'replay;
-                }
-                deleted.insert(id);
-                // the reference lists holding id are those of its keywords (setup
-                // and replay postings both come from doc_kw); scanning every list
-                // would cost O(all postings) per removal, quadratic under --scale
-                for w in &wl.doc_kw[&id] {
-                    if let Some(list) = refmm.get_mut(w) {
-                        list.retain(|x| *x != id);
-                    }
-                }
-            }
-            if m.total_appends - last_snap >= snap_every {
-                last_snap = m.total_appends;
-                snap(&m, &mut ws);
-            }
-            if m.total_appends - last_search >= search_every {
-                last_search = m.total_appends;
-                do_search(&m, &refmm, &mut rng, &mut pv, &mut pd, &mut wq);
-            }
-        }
-        live_docs.push(d);
-    }
-    let replay_s = t_replay.elapsed().as_secs_f64();
-    snap(&m, &mut ws);
+    let opts = ReplayOpts { del_frac, upd_frac, docdel_frac, search_every, snap_every, max_appends: a.u("max-appends", 0) };
+    let mut st = ReplayState::after_setup(&wl, &mm_build);
+    let replay_s = replay(&mut m, &wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, rng| match ev {
+        Event::Action { act, owner_ms } => handle(act, owner_ms, m, rng, &mut pv, &mut pd, &mut wb, &mut we),
+        Event::Search { refmm } => do_search(&*m, refmm, rng, &mut pv, &mut pd, &mut wq),
+        Event::Snap => snap(&*m, &mut ws),
+    });
     if m.halted {
         // a public failure (stash overflow): the structure stopped; counted in the summary
         println!("[{label}] HALTED after {} appends: {}", m.total_appends, m.halt_reason);
-    } else {
-        do_search(&m, &refmm, &mut rng, &mut pv, &mut pd, &mut wq);
     }
     for w in [&mut wb, &mut ws, &mut wq, &mut we] {
         w.flush().unwrap();

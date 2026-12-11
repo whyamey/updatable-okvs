@@ -35,25 +35,31 @@ def is_valid_word(word):
     return word.isalpha() and len(word) > 3 and word.lower() in ENGLISH_WORDS
 
 
+def keywords_of_text(text, email=True):
+    """The keyword set of a text: lower-cased English dictionary words of more
+    than three letters, stop words removed. For an email, header lines and
+    quoted lines are dropped first."""
+    text = text.lower()
+    if email:
+        text = re.sub(r"^.*?:\s.*?$", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^>.*?$", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[^\w\s]", " ", text)
+
+    words = word_tokenize(text)
+    return {
+        word.lower()
+        for word in words
+        if word.lower() not in STOP_WORDS and is_valid_word(word)
+    }
+
+
 def extract_keywords(args):
     """Extract keywords from a single file"""
     file_path, doc_id = args
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read().lower()
-
-        text = re.sub(r"^.*?:\s.*?$", "", text, flags=re.MULTILINE)
-        text = re.sub(r"^>.*?$", "", text, flags=re.MULTILINE)
-        text = re.sub(r"[^\w\s]", " ", text)
-
-        words = word_tokenize(text)
-        words = {
-            word.lower()
-            for word in words
-            if word.lower() not in STOP_WORDS and is_valid_word(word)
-        }
-
-        return doc_id, list(words)
+            text = f.read()
+        return doc_id, list(keywords_of_text(text))
     except Exception as e:
         print(f"Error processing {file_path}: {str(e)}")
         return None, []

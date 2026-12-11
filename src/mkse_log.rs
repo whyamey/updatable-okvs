@@ -420,6 +420,9 @@ pub struct MkseLog {
     /// filler insertions and superseded chunks kept (reuse_freed = false)
     pub fillers: u64,
     pub superseded: u64,
+    /// ValMap chunks freed because a commit superseded them (reuse mode): the
+    /// only ValMap deletions; user deletions append tombstone postings
+    pub freed_superseded: u64,
     /// fixed layout: version map (id -> (u, n_id, deleted)) of the documents
     /// edited or removed in the current epoch, and the slots used (one per
     /// edit or removal, a public count)
@@ -669,6 +672,7 @@ impl MkseLog {
             pend_pad_overflow: 0,
             fillers: 0,
             superseded: 0,
+            freed_superseded: 0,
             vmap: HashMap::new(),
             vmap_ops: 0,
             vmap_peak: 0,
@@ -1346,6 +1350,7 @@ impl MkseLog {
             let mut free = None;
             if have > 0 && self.cfg.reuse_freed {
                 free = Some(self.chunk_key(&name, i, have));
+                self.freed_superseded += 1;
             } else if have > 0 {
                 self.superseded += 1;
             }
