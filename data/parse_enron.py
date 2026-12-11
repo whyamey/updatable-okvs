@@ -14,6 +14,8 @@ from nltk.corpus import stopwords, words
 
 
 nltk.download("punkt", quiet=True)
+# NLTK 3.8.2 and later tokenize with punkt_tab
+nltk.download("punkt_tab", quiet=True)
 nltk.download("stopwords", quiet=True)
 nltk.download("words", quiet=True)
 

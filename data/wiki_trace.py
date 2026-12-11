@@ -191,6 +191,7 @@ def main():
         return
 
     outdir = os.path.dirname(os.path.abspath(a.out))
+    os.makedirs(outdir, exist_ok=True)
     raws = []
     procs = []
     per = max(1, a.jobs // len(a.dumps))

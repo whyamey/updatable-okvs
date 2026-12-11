@@ -1,0 +1,8 @@
+# Python packages for the data scripts in this folder:
+#   pip install -r data/requirements.txt
+# parse_enron.py and wiki_trace.py (which uses parse_enron's tokenizer) need
+# NLTK; on first import parse_enron.py downloads its data (punkt, punkt_tab,
+# stopwords, words) into ~/nltk_data. enron_trace.py needs only the standard
+# library. wiki_trace.py also calls GNU sort.
+nltk>=3.8
+tqdm>=4.0

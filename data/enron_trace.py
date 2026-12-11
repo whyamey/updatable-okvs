@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--delete-delay", default="exp:7d")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     rng = random.Random(a.seed)
     delay = parse_delay(a.delete_delay)
 
