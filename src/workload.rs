@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
+mod history;
+
 // ------------------------------------------------------------------ args
 
 pub struct Args(pub HashMap<String, String>);
@@ -165,6 +167,9 @@ pub struct TraceEvent {
 }
 
 pub struct Trace {
+    /// For full-history runs the trace stays on disk. Only the dictionary
+    /// sizing statistics, and live state at the cutoff are retained.
+    pub history: Option<history::History>,
     pub names: Vec<String>,
     pub events: Vec<TraceEvent>,
     /// events applied at setup (the rest are replayed)
@@ -191,7 +196,9 @@ pub struct Trace {
 /// `mm_full` holds, per keyword, one entry per posting the whole trace appends
 /// (it sizes ValMap; `all_kw` comes from it).
 pub fn load_trace(path: &str, build_frac: f64, build_until: Option<i64>, max_events: usize, default_len: usize) -> Workload {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("trace {path}: {e}"));
+    use std::io::BufRead;
+    // A bounded evaluation may read a prefix of a multi-terabyte history.
+    let text = std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| panic!("trace {path}: {e}")));
     let mut names: Vec<String> = Vec::new();
     let mut ix: HashMap<String, u32> = HashMap::new();
     let mut intern = |w: &str, names: &mut Vec<String>| -> u32 {
@@ -205,6 +212,7 @@ pub fn load_trace(path: &str, build_frac: f64, build_until: Option<i64>, max_eve
     };
     let mut events = Vec::new();
     for (ln, line) in text.lines().enumerate() {
+        let line = line.unwrap_or_else(|e| panic!("trace {path}: {e}"));
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -338,13 +346,16 @@ pub fn load_trace(path: &str, build_frac: f64, build_until: Option<i64>, max_eve
         doc_kw,
         nb,
         default_len,
-        trace: Some(Trace { names, events, setup_events, setup_mm, setup_kws, replay_doc_bytes, max_len }),
+        trace: Some(Trace { names, events, setup_events, setup_mm, setup_kws, replay_doc_bytes, max_len, history: None }),
     }
 }
 
 pub fn workload(a: &Args, rng: &mut StdRng) -> Workload {
     if a.b("trace") {
         assert!(a.u("scale", 1) <= 1, "--scale is not supported with --trace");
+        if a.b("stream-trace") {
+            return history::load(a);
+        }
         let bu = if a.b("build-until") { Some(a.s("build-until", "0").parse::<i64>().expect("--build-until")) } else { None };
         return load_trace(&a.s("trace", ""), a.f("build-frac", 0.8), bu, a.u("max-events", 0), a.u("default-doc-len", 4096));
     }
@@ -468,9 +479,17 @@ pub fn log_cfg(a: &Args, wl: &Workload) -> LogCfg {
         .iter()
         .map(|(_, ids)| ((ids.len() as f64 * (1.0 + del)).ceil() as usize + c - 1) / c)
         .sum();
+    let history = wl.trace.as_ref().and_then(|tr| tr.history.as_ref());
+    let chunks = if let Some(h) = history {
+        // A rebuild folds tombstones. Between rebuilds allow one extra
+        // posting per append, and one partial chunk per keyword.
+        let period = a.u("val-every", a.u("major-every", 1_000_000));
+        let extra = if period == 0 { h.writes } else { period.min(h.writes) };
+        wl.mm_full.len() + (h.peak_postings + extra).div_ceil(c)
+    } else { chunks };
     let mu_of = |mf: f64| ((mf * chunks as f64).ceil() as usize).max(64);
     let mu_val = match a.s("val-mu", "auto").as_str() {
-        "auto" => mu_of(a.f("mu-factor", 2.0)),
+        "auto" => mu_of(a.f("mu-factor", if history.is_some() { 2.25 } else { 2.0 })),
         x => parse_num(x) as usize,
     };
     // public ValMap rebuild size: ceil(0.46 mu) of the reuse-mode table (keep
@@ -496,7 +515,12 @@ pub fn log_cfg(a: &Args, wl: &Workload) -> LogCfg {
         edits = tr.replay_doc_bytes.iter().map(|&l| ((l + doc_row - 1) / doc_row).max(1)).sum::<usize>() as f64;
         avg = 1.0;
     }
-    let doc_rows = ((doc_chunks as f64 + edits * avg) * (1.0 + a.f("doc-spare", 0.2))).ceil() as usize + 64;
+    if let Some(h) = history {
+        // The measured peak already includes every document at the cutoff.
+        // Count just the additional rows beyond the base once.
+        edits = h.peak_rows.checked_sub(doc_chunks).expect("base exceeds measured peak") as f64;
+    }
+    let mut doc_rows = ((doc_chunks as f64 + edits * avg) * (1.0 + a.f("doc-spare", 0.2))).ceil() as usize + 64;
     // public cap on live DocMap chunks at a repack / rebuild: the expected
     // content (all documents of the data set + edits) without the spare rows,
     // so a repack leaves doc_rows - doc_live_cap ~ doc-spare * doc_live_cap + 64
@@ -505,6 +529,13 @@ pub fn log_cfg(a: &Args, wl: &Workload) -> LogCfg {
         "auto" => (doc_chunks as f64 + edits * avg).ceil() as usize,
         x => parse_num(x) as usize,
     };
+    if history.is_some() {
+        // Repacking leaves exactly doc_rows - doc_live_cap virgin rows.
+        // Even the largest revision must fit immediately after a repack.
+        let largest = wl.trace.as_ref().unwrap().max_len.values().max().copied().unwrap_or(0).div_ceil(doc_row);
+        doc_rows = doc_rows.max(doc_live_cap.checked_add(largest.max(1)).expect("DocMap row overflow"));
+        assert!(doc_rows <= u32::MAX as usize, "DocMap needs more than 32-bit row indices");
+    }
     let stateless = a.b("stateless");
     let policy = match a.s("policy", "batched").as_str() {
         // stateless clients: every batch commits everything pending (theta = 1),
@@ -891,10 +922,18 @@ where
             }
         }};
     }
-    for e in &tr.events[tr.setup_events..] {
+    use std::borrow::Cow;
+    let events: Box<dyn Iterator<Item = Cow<'_, TraceEvent>> + '_> = match &tr.history {
+        Some(h) => Box::new(h.iter(&tr.names).map(Cow::Owned)),
+        None => Box::new(tr.events[tr.setup_events..].iter().map(Cow::Borrowed)),
+    };
+    let mut processed = 0;
+    for e in events {
         if o.max_appends > 0 && m.total_appends >= o.max_appends {
             break;
         }
+        if m.halted { break; }
+        processed += 1;
         let alive = cur.contains_key(&e.doc);
         match (e.op, alive) {
             (TraceOp::Del, false) => {}
@@ -958,6 +997,11 @@ where
         }
     }
     let replay_s = t_replay.elapsed().as_secs_f64();
+    if let Some(h) = &tr.history {
+        let suffix = h.events - tr.setup_events;
+        eprintln!("history replayed {processed}/{suffix} events, halted={}", m.halted);
+        assert!(!m.halted && (o.max_appends > 0 || processed == suffix), "incomplete history replay");
+    }
     f(Event::Snap, m, rng);
     if !m.halted {
         f(Event::Search { refmm: &st.refmm }, m, rng);

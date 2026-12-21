@@ -321,7 +321,16 @@ pub struct Action {
 
 #[derive(Clone, Debug, Default)]
 pub struct BatchOut {
+    /// Optional benchmark transcript in execution order, including padding.
+    /// Never serialize these owner-only values as part of a public log.
+    pub writes: Vec<Option<ValWrite>>,
+    /// Committed chunks before the first captured batch after a rebuild.
+    pub new_base: Option<Vec<ValWrite>>,
     pub index: u64,
+    /// Placement benchmark counters, recorded before and during execution.
+    pub val_epoch: u32,
+    pub val_before: usize,
+    pub superseded: usize,
     pub real_ops: usize,
     pub dummy_ops: usize,
     /// flush records appended (K, or the keywords served in measure mode)
@@ -355,7 +364,17 @@ impl SearchOut {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ValWrite {
+    pub old: Option<Key>,
+    pub key: Key,
+    pub value: Vec<u8>,
+}
+
 pub struct MkseLog {
+    /// Opt in to copying the owner inputs for a separate ValMap evaluation.
+    pub capture_writes: bool,
+    captured_epoch: u32,
     pub cfg: LogCfg,
     ki: OwnerKeys,
     kl: OwnerKeys,
@@ -482,6 +501,22 @@ pub fn dec_postings(b: &[u8], pb: usize) -> Vec<Posting> {
 
 impl MkseLog {
     // ------------------------------------------------------------ keys
+
+    /// Current canonical ValMap entries for benchmarking a fresh placement.
+    /// Setup fillers are omitted. These values belong to the owner.
+    pub fn committed_writes(&self) -> Vec<ValWrite> {
+        let mut writes = Vec::with_capacity(self.val_live);
+        for kw in &self.kws {
+            for (i, chunk) in kw.committed.chunks(self.cfg.chunk_cap()).enumerate() {
+                writes.push(ValWrite {
+                    old: None,
+                    key: self.chunk_key(&kw.name, i, chunk.len()),
+                    value: enc_postings(chunk, self.cfg.posting_bytes),
+                });
+            }
+        }
+        writes
+    }
 
     fn chunk_key(&self, w: &str, i: usize, len: usize) -> Key {
         Key::sub(w.as_bytes(), ((self.val_epoch as u64) << 48) | ((i as u64) << 16) | len as u64)
@@ -636,6 +671,8 @@ impl MkseLog {
             kd,
             val,
             val_epoch: 0,
+            capture_writes: false,
+            captured_epoch: 0,
             kws: Vec::new(),
             kw_ix: HashMap::new(),
             pending_kws: BTreeSet::new(),
@@ -1235,7 +1272,11 @@ impl MkseLog {
             }
         }
         due.sort_unstable();
-        let mut out = BatchOut { index: now, due: due.len(), ..Default::default() };
+        let mut out = BatchOut { index: now, due: due.len(), val_epoch: self.val_epoch, val_before: self.val.len(), ..Default::default() };
+        if self.capture_writes && self.captured_epoch != self.val_epoch {
+            out.new_base = Some(self.committed_writes());
+            self.captured_epoch = self.val_epoch;
+        }
         // 1. plan the K operations (owner state advances; nothing is executed yet)
         let mut plan: Vec<Option<ChunkWrite>> = Vec::with_capacity(k.min(1 << 20));
         let mut served: Vec<u32> = Vec::new();
@@ -1272,11 +1313,20 @@ impl MkseLog {
         let mut br = std::mem::replace(&mut self.brng, StdRng::seed_from_u64(0));
         plan.shuffle(&mut br);
         for op in plan {
+            if self.capture_writes {
+                assert!(self.cfg.reuse_freed, "captured writes require dummy padding");
+                out.writes.push(op.as_ref().map(|c| ValWrite {
+                    old: c.free.clone(),
+                    key: c.key.clone(),
+                    value: c.val.clone(),
+                }));
+            }
             let o = match op {
                 Some(c) => {
                     if let Some(old) = c.free {
                         let removed = self.val.remove(&old);
                         debug_assert!(removed, "missing chunk {old:?}");
+                        out.superseded += usize::from(removed);
                     }
                     self.val.insert(&c.key, c.keys.0, c.keys.1, c.val, &mut br)
                 }
