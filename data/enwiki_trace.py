@@ -7,9 +7,12 @@ Keep completed page ranges in OUT.tsv.parts until the external sort succeeds.
 import argparse
 import bz2
 from collections import defaultdict
-from datetime import datetime
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException
+import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -25,6 +28,29 @@ from xml.etree import ElementTree as ET
 
 BASE = "https://dumps.wikimedia.org/other/mediawiki_content_history/enwiki"
 NAME = re.compile(r"enwiki-(\d{4}-\d\d-01)-p(\d+)(?:p(\d+)|r(\d+)r(\d+))\.xml\.bz2")
+
+# Pool workers share a single transfer slot, including time spent in
+# backoff. Parsing, tokenization and local files never hold the slot.
+_transfer = nullcontext()
+
+
+def _init_worker(transfer):
+    global _transfer
+    _transfer = transfer
+
+
+def retry_after(value):
+    """Retry-After can be a delay in seconds or an absolute HTTP date."""
+    value = value.strip()
+    if value.isdigit():
+        return int(value)
+    try:
+        stamp = parsedate_to_datetime(value)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil(stamp.timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError):
+        return 0
 
 
 def groups(manifest):
@@ -57,7 +83,8 @@ def groups(manifest):
 
 
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "UOKVS-Research/1.0 (English Wikipedia history replay)"})
+    agent = os.environ.get("ENWIKI_USER_AGENT", "UOKVS-Research/1.0 (English Wikipedia history replay)")
+    req = urllib.request.Request(url, headers={"User-Agent": agent})
     return urllib.request.urlopen(req, timeout=180)
 
 
@@ -67,8 +94,8 @@ class ChecksumError(ValueError):
 
 def download(url, path=None, expected=None):
     """Read the manifest or stream one verified shard. Retry only failed files."""
-    for attempt in range(5):
-        delay = 5 * 2**attempt
+    transient = throttled = 0
+    while True:
         try:
             with fetch(url) as response:
                 if path is None:
@@ -82,14 +109,22 @@ def download(url, path=None, expected=None):
                     raise ChecksumError(f"SHA256 mismatch for {path.name}")
                 return
         except (urllib.error.URLError, HTTPException, ConnectionError, TimeoutError, ChecksumError) as error:
-            if attempt == 4:
-                raise
+            retry = 0
             if isinstance(error, urllib.error.HTTPError):
+                error.close()
                 if error.code not in (408, 429) and error.code < 500:
                     raise
-                retry = error.headers.get("Retry-After", "")
-                if retry.isdigit():
-                    delay = max(delay, int(retry))
+                retry = retry_after((error.headers or {}).get("Retry-After", ""))
+            if isinstance(error, urllib.error.HTTPError) and error.code == 429:
+                if throttled >= 10:
+                    raise
+                delay = max(retry, min(900, 60 * 2**throttled))
+                throttled += 1
+            else:
+                if transient >= 4:
+                    raise
+                delay = max(retry, 5 * 2**transient)
+                transient += 1
             print(f"{url}: {error}. Retrying in {delay}s", file=sys.stderr, flush=True)
             time.sleep(delay)
 
@@ -159,7 +194,8 @@ def convert(job):
                         raise ChecksumError(f"SHA256 mismatch for {name}")
                 else:
                     path = Path(work) / name
-                    download(source + name, path, expected)
+                    with _transfer:
+                        download(source + name, path, expected)
                 yield path
                 if not isinstance(source, Path):
                     path.unlink()
@@ -185,7 +221,11 @@ def build(out, source, manifest, jobs, keep=False):
              for files in parts]
     # Initialize the tokenizer once before forking or spawning workers.
     import wiki_trace  # noqa: F401
-    with multiprocessing.Pool(jobs) as pool:
+    if isinstance(source, str):
+        print(f"enwiki {date} one download at a time, {jobs} conversion workers",
+              file=sys.stderr, flush=True)
+    with multiprocessing.Pool(jobs, initializer=_init_worker,
+                              initargs=(multiprocessing.Lock(),)) as pool:
         for i, _ in enumerate(pool.imap_unordered(convert, tasks), 1):
             print(f"enwiki {date} {i}/{len(tasks)} ranges", file=sys.stderr, flush=True)
 
